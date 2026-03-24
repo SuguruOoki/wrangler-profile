@@ -1,0 +1,254 @@
+#!/usr/bin/env bash
+# wrangler-profile: Cloudflare Wrangler マルチアカウント切り替えツール
+#
+# Usage:
+#   wrangler-profile add <name>          プロファイル追加（対話式）
+#   wrangler-profile use <name>          プロファイル切り替え
+#   wrangler-profile list                一覧表示
+#   wrangler-profile current             現在のプロファイル表示
+#   wrangler-profile remove <name>       プロファイル削除
+#   wrangler-profile exec <name> -- <cmd>  一時的に別プロファイルでコマンド実行
+#
+# 仕組み:
+#   ~/.wrangler/profiles/ にプロファイルごとの設定を保存
+#   ~/.wrangler/profiles/.current に現在のプロファイル名を記録
+#   シェル環境変数 CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID を設定
+
+set -euo pipefail
+
+PROFILES_DIR="$HOME/.wrangler/profiles"
+CURRENT_FILE="$PROFILES_DIR/.current"
+SHELL_ENV_FILE="$PROFILES_DIR/.env.current"
+
+# 初期化
+mkdir -p "$PROFILES_DIR"
+
+usage() {
+  cat <<'EOF'
+wrangler-profile: Cloudflare Wrangler マルチアカウント管理
+
+Commands:
+  add <name>              プロファイル追加（対話式）
+  use <name>              プロファイル切り替え（シェル再読み込み要）
+  list                    プロファイル一覧
+  current                 現在のプロファイル表示
+  remove <name>           プロファイル削除
+  exec <name> -- <cmd>    一時的に別プロファイルでコマンド実行
+  env <name>              eval用の環境変数出力
+  whoami                  現在のアカウント情報表示
+
+Examples:
+  wrangler-profile add personal
+  wrangler-profile add work
+  wrangler-profile use work
+  wrangler-profile exec personal -- wrangler deploy
+  eval "$(wrangler-profile env work)"
+
+Setup:
+  ~/.zshrc に以下を追加すると、シェル起動時に自動適用されます:
+    [[ -f ~/.wrangler/profiles/.env.current ]] && source ~/.wrangler/profiles/.env.current
+EOF
+}
+
+cmd_add() {
+  local name="${1:?プロファイル名を指定してください}"
+  local profile_file="$PROFILES_DIR/$name.env"
+
+  if [[ -f "$profile_file" ]]; then
+    echo "⚠  プロファイル '$name' は既に存在します。上書きしますか? [y/N]"
+    read -r confirm
+    [[ "$confirm" != "y" && "$confirm" != "Y" ]] && echo "中断しました" && exit 0
+  fi
+
+  echo "=== プロファイル '$name' を追加 ==="
+  echo ""
+  echo "Cloudflare ダッシュボード → My Profile → API Tokens で作成できます"
+  echo "https://dash.cloudflare.com/profile/api-tokens"
+  echo ""
+
+  read -rp "API Token: " api_token
+  read -rp "Account ID: " account_id
+  read -rp "メールアドレス (任意、メモ用): " email
+
+  # トークンのバリデーション（簡易）
+  if [[ -z "$api_token" || -z "$account_id" ]]; then
+    echo "❌ API Token と Account ID は必須です"
+    exit 1
+  fi
+
+  cat > "$profile_file" <<ENVEOF
+# wrangler-profile: $name
+# Email: ${email:-N/A}
+# Created: $(date +%Y-%m-%d)
+export CLOUDFLARE_API_TOKEN="$api_token"
+export CLOUDFLARE_ACCOUNT_ID="$account_id"
+ENVEOF
+
+  chmod 600 "$profile_file"
+  echo "✓ プロファイル '$name' を保存しました ($profile_file)"
+
+  # 最初のプロファイルなら自動でcurrentに設定
+  if [[ ! -f "$CURRENT_FILE" ]]; then
+    cmd_use "$name"
+  fi
+}
+
+cmd_use() {
+  local name="${1:?プロファイル名を指定してください}"
+  local profile_file="$PROFILES_DIR/$name.env"
+
+  if [[ ! -f "$profile_file" ]]; then
+    echo "❌ プロファイル '$name' が見つかりません"
+    echo "利用可能: $(cmd_list_names)"
+    exit 1
+  fi
+
+  echo "$name" > "$CURRENT_FILE"
+  cp "$profile_file" "$SHELL_ENV_FILE"
+
+  echo "✓ プロファイルを '$name' に切り替えました"
+  echo ""
+  echo "現在のシェルに反映するには:"
+  echo "  source ~/.wrangler/profiles/.env.current"
+  echo ""
+  echo "または:"
+  echo '  eval "$(wrangler-profile env '"$name"')"'
+}
+
+cmd_list() {
+  local current=""
+  [[ -f "$CURRENT_FILE" ]] && current=$(cat "$CURRENT_FILE")
+
+  echo "=== Wrangler Profiles ==="
+  local found=0
+  for f in "$PROFILES_DIR"/*.env; do
+    [[ "$f" == "$PROFILES_DIR/.env.current" ]] && continue
+    [[ ! -f "$f" ]] && continue
+    found=1
+    local pname
+    pname=$(basename "$f" .env)
+    local email
+    email=$(grep "^# Email:" "$f" 2>/dev/null | sed 's/# Email: //')
+    local account_id
+    account_id=$(grep "^export CLOUDFLARE_ACCOUNT_ID=" "$f" | sed 's/.*="//' | sed 's/"//')
+
+    if [[ "$pname" == "$current" ]]; then
+      echo "  ● $pname  (${email:-N/A})  account:${account_id:0:8}..."
+    else
+      echo "    $pname  (${email:-N/A})  account:${account_id:0:8}..."
+    fi
+  done
+
+  if [[ $found -eq 0 ]]; then
+    echo "  (プロファイルなし。'wrangler-profile add <name>' で追加)"
+  fi
+}
+
+cmd_list_names() {
+  for f in "$PROFILES_DIR"/*.env; do
+    [[ "$f" == "$PROFILES_DIR/.env.current" ]] && continue
+    [[ ! -f "$f" ]] && continue
+    basename "$f" .env
+  done | tr '\n' ', ' | sed 's/,$//'
+}
+
+cmd_current() {
+  if [[ ! -f "$CURRENT_FILE" ]]; then
+    echo "(未設定)"
+    return
+  fi
+  local current
+  current=$(cat "$CURRENT_FILE")
+  echo "現在のプロファイル: $current"
+
+  # 環境変数が実際にセットされているか確認
+  if [[ -n "${CLOUDFLARE_API_TOKEN:-}" ]]; then
+    echo "CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:0:8}..."
+    echo "CLOUDFLARE_ACCOUNT_ID: ${CLOUDFLARE_ACCOUNT_ID:-未設定}"
+  else
+    echo "⚠  環境変数が未反映です。以下を実行してください:"
+    echo "  source ~/.wrangler/profiles/.env.current"
+  fi
+}
+
+cmd_remove() {
+  local name="${1:?プロファイル名を指定してください}"
+  local profile_file="$PROFILES_DIR/$name.env"
+
+  if [[ ! -f "$profile_file" ]]; then
+    echo "❌ プロファイル '$name' が見つかりません"
+    exit 1
+  fi
+
+  echo "プロファイル '$name' を削除しますか? [y/N]"
+  read -r confirm
+  [[ "$confirm" != "y" && "$confirm" != "Y" ]] && echo "中断しました" && exit 0
+
+  rm "$profile_file"
+  echo "✓ プロファイル '$name' を削除しました"
+
+  # currentだった場合はクリア
+  if [[ -f "$CURRENT_FILE" ]] && [[ "$(cat "$CURRENT_FILE")" == "$name" ]]; then
+    rm "$CURRENT_FILE"
+    rm -f "$SHELL_ENV_FILE"
+    echo "⚠  現在のプロファイルがクリアされました"
+  fi
+}
+
+cmd_exec() {
+  local name="${1:?プロファイル名を指定してください}"
+  shift
+  # -- のスキップ
+  [[ "${1:-}" == "--" ]] && shift
+
+  local profile_file="$PROFILES_DIR/$name.env"
+  if [[ ! -f "$profile_file" ]]; then
+    echo "❌ プロファイル '$name' が見つかりません"
+    exit 1
+  fi
+
+  # サブシェルでプロファイルを読み込んでコマンド実行
+  (
+    source "$profile_file"
+    exec "$@"
+  )
+}
+
+cmd_env() {
+  local name="${1:?プロファイル名を指定してください}"
+  local profile_file="$PROFILES_DIR/$name.env"
+
+  if [[ ! -f "$profile_file" ]]; then
+    echo "❌ プロファイル '$name' が見つかりません" >&2
+    exit 1
+  fi
+
+  grep "^export " "$profile_file"
+}
+
+cmd_whoami() {
+  if [[ -z "${CLOUDFLARE_API_TOKEN:-}" ]]; then
+    echo "⚠  CLOUDFLARE_API_TOKEN が未設定です"
+    echo "  wrangler-profile use <name> && source ~/.wrangler/profiles/.env.current"
+    exit 1
+  fi
+  wrangler whoami
+}
+
+# メインルーティング
+case "${1:-help}" in
+  add)     shift; cmd_add "$@" ;;
+  use)     shift; cmd_use "$@" ;;
+  list|ls) cmd_list ;;
+  current) cmd_current ;;
+  remove|rm) shift; cmd_remove "$@" ;;
+  exec)    shift; cmd_exec "$@" ;;
+  env)     shift; cmd_env "$@" ;;
+  whoami)  cmd_whoami ;;
+  help|-h|--help) usage ;;
+  *)
+    echo "❌ 不明なコマンド: $1"
+    usage
+    exit 1
+    ;;
+esac
